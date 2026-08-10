@@ -174,8 +174,23 @@ def _cookie_value(cookie: str, *names: str) -> str:
     return ""
 
 
+def clean_cookie(cookie: str) -> str:
+    """清理 Cookie：去除首尾引号、所有空白字符（空格/换行/制表符），规范化分隔符。
+
+    用户从 App/网页复制 Cookie 时常会带入换行、引号或多余空格，
+    若不清理会导致字段解析失败（表现为 -100 登录失效）。
+    """
+    if not cookie:
+        return ""
+    cookie = cookie.strip().strip('"').strip("'")
+    cookie = re.sub(r"\s+", "", cookie)  # 移除所有空白
+    cookie = re.sub(r";+", ";", cookie)  # 多个分号合并为一个
+    return cookie.strip(";")
+
+
 def build_stoken_cookie(cookie: str) -> str:
     """从完整 Cookie 中提取 stuid/stoken/mid 组成 App 社区签到使用的 Cookie。"""
+    cookie = clean_cookie(cookie)
     if not cookie:
         return ""
     uid = _cookie_value(
@@ -200,7 +215,7 @@ def describe_award(awards: list[dict[str, Any]], index: int) -> str:
     return f"「{award.get('name', '未知')}」x{award.get('cnt', '?')}"
 
 
-@register("astrbot_plugin_miyoushe_sign", "AstrBot Developer", "每天自动在米游社进行每日签到", "v1.0.0")
+@register("astrbot_plugin_miyoushe_sign", "AstrBot Developer", "每天自动在米游社进行每日签到", "v1.0.1")
 class MiyousheSignPlugin(Star):
     """米游社每日签到插件。"""
 
@@ -274,7 +289,7 @@ class MiyousheSignPlugin(Star):
     async def do_sign_all(self) -> list[str]:
         """执行全部签到（社区签到 + 游戏签到），返回结果文本行列表。"""
         lines = ["【米游社每日签到】"]
-        cookie = str(self.config.get("cookie", "") or "").strip()
+        cookie = clean_cookie(str(self.config.get("cookie", "") or ""))
         if not cookie:
             lines.append("❌ 未配置米游社 Cookie，请在 AstrBot WebUI 的插件配置中填写。")
             lines.append("💡 发送 /米游社帮助 查看如何获取 Cookie。")
@@ -295,7 +310,7 @@ class MiyousheSignPlugin(Star):
 
     async def _community_sign(self) -> list[str]:
         lines: list[str] = []
-        cookie = str(self.config.get("cookie", "") or "").strip()
+        cookie = clean_cookie(str(self.config.get("cookie", "") or ""))
         stoken_cookie = build_stoken_cookie(cookie)
         if not stoken_cookie:
             lines.append(
@@ -326,7 +341,10 @@ class MiyousheSignPlugin(Star):
             elif code == 1034:
                 lines.append(f"⚠️ {name} 触发验证码，本次跳过（可稍后在米游社手动签到）")
             elif code in (-100, 1008, 10103, 10104):
-                lines.append(f"❌ {name} Cookie 无效或登录过期（{msg}）")
+                lines.append(
+                    f"❌ {name} 登录失效（{msg}）：请重新登录米游社获取新 Cookie 后，"
+                    "在插件配置中更新 `cookie` 并保存。"
+                )
             else:
                 lines.append(f"❌ {name} 签到失败：{msg}({code})")
             await asyncio.sleep(random.uniform(1, 2))
@@ -340,7 +358,7 @@ class MiyousheSignPlugin(Star):
         game = GAMES[game_key]
         name = game["name"]
         lines: list[str] = []
-        cookie = str(self.config.get("cookie", "") or "").strip()
+        cookie = clean_cookie(str(self.config.get("cookie", "") or ""))
         if not cookie:
             lines.append(f"❌ {name} 签到失败：未配置 Cookie")
             return lines
@@ -357,7 +375,10 @@ class MiyousheSignPlugin(Star):
         if retcode != 0:
             msg = str(roles_data.get("message", ""))
             if retcode == -100:
-                return [f"❌ {name} Cookie 无效或登录过期（{msg}）"]
+                return [
+                    f"❌ {name} 登录失效（{msg}）：请重新登录米游社获取新 Cookie 后，"
+                    "在插件配置中更新 `cookie` 并保存。"
+                ]
             return [f"❌ {name} 获取绑定角色失败：{msg}({retcode})"]
         roles = (roles_data.get("data") or {}).get("list") or []
         if not roles:
@@ -445,9 +466,27 @@ class MiyousheSignPlugin(Star):
     # ------------------------------------------------------------------
 
     async def _check_cookie(self) -> str:
-        cookie = str(self.config.get("cookie", "") or "").strip()
+        cookie = clean_cookie(str(self.config.get("cookie", "") or ""))
         if not cookie:
             return "❌ 未配置 Cookie，请在插件配置中填写。"
+        # 检测关键字段是否齐全，帮助定位问题
+        has_uid = bool(
+            _cookie_value(
+                cookie,
+                "stuid", "stuid_v2", "account_id", "account_id_v2",
+                "ltuid", "ltuid_v2", "login_uid",
+            )
+        )
+        has_stoken = bool(_cookie_value(cookie, "stoken", "stoken_v2"))
+        has_mid = bool(_cookie_value(cookie, "mid", "mid_v2", "account_mid_v2", "ltmid_v2"))
+        has_ltoken = bool(_cookie_value(cookie, "ltoken", "ltoken_v2"))
+        field_info = (
+            "字段检测："
+            f"stuid={'✅' if has_uid else '❌'} | "
+            f"stoken={'✅' if has_stoken else '❌'} | "
+            f"mid={'✅' if has_mid else '❌'} | "
+            f"ltoken={'✅' if has_ltoken else '❌'}"
+        )
         headers = {
             "Accept": "application/json, text/plain, */*",
             "Origin": "https://webstatic.mihoyo.com",
@@ -462,18 +501,23 @@ class MiyousheSignPlugin(Star):
                 BBS_TASKS_URL, headers=headers, params={"point_sn": "myb"}
             )
         except Exception as e:
-            return f"❌ 请求失败：{e}"
+            return f"❌ 请求失败：{e}\n{field_info}"
         code = data.get("retcode")
         if code == 0:
             d = data.get("data") or {}
             received = d.get("already_received_points", "?")
             total = d.get("total_points", "?")
-            stoken_ok = "✅" if build_stoken_cookie(cookie) else "❌"
             return (
-                f"✅ Cookie 有效。米游币：今日已得 {received}，总计 {total}。\n"
-                f"社区签到所需 stuid/stoken：{stoken_ok}"
+                f"✅ Cookie 有效。米游币：今日已得 {received}，总计 {total}。\n{field_info}"
             )
-        return f"❌ Cookie 无效或过期：{data.get('message', '')}({code})"
+        if code == -100:
+            return (
+                f"❌ Cookie 登录状态失效（-100）：请重新登录米游社获取新 Cookie。\n"
+                f"{field_info}\n"
+                f"💡 社区签到需要 App 版 Cookie（含 stuid/stoken）；"
+                "游戏签到用网页 Cookie 即可。"
+            )
+        return f"❌ Cookie 无效或过期：{data.get('message', '')}({code})\n{field_info}"
 
     # ------------------------------------------------------------------
     # 每日自动签到
