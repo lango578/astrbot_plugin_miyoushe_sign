@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
+import os
 import random
 import re
 import string
@@ -46,7 +48,16 @@ BBS_VERSION = "2.106.2"
 BBS_SALT = "idMMaGYmVgPzh3wxmWudUXKUPGidO7GM"  # 米游社 App 通用 salt（DS v1）
 BBS_WEB_SALT = "G1ktdwFL4IyGkHuuWSmz0wUe9Db9scyK"  # 网页端 / 游戏签到 salt（DS v1）
 BBS_X6_SALT = "t0qEgfub6cvueAPgR5m9aQWWVciEer7v"  # 米游社 App x6 salt（DS v2，社区签到）
-PASSPORT_APP_ID = "bll8iq97cem8"  # x-rpc-verify_key
+PASSPORT_APP_ID = "bll8iq97cem8"  # x-rpc-verify_key / x-rpc-app_id
+PASSPORT_X4_SALT = "xV8v4Qu54lUKrEYFZkJhB8cuOh9Asafs"  # 通行证接口 salt（DS v2，扫码登录/换 token）
+
+PASSPORT_API = "https://passport-api.mihoyo.com"
+PASSPORT_APP_VERSION = "2.90.1"
+PASSPORT_APP_UA = f"Mozilla/5.0 miHoYoBBS/{PASSPORT_APP_VERSION} Capture/2.2.0"
+QRCODE_FETCH_URL = f"{PASSPORT_API}/account/ma-cn-passport/app/createQRLogin"
+QRCODE_QUERY_URL = f"{PASSPORT_API}/account/ma-cn-passport/app/queryQRLoginStatus"
+LTOKEN_BY_STOKEN_URL = f"{PASSPORT_API}/account/auth/api/getLTokenBySToken"
+COOKIE_TOKEN_BY_STOKEN_URL = f"{PASSPORT_API}/account/auth/api/getCookieAccountInfoBySToken"
 
 MOBILE_UA = (
     "Mozilla/5.0 (Linux; Android 12; Unspecified Device) "
@@ -159,6 +170,14 @@ def ds_v2(salt: str, query: str = "", body: str = "") -> str:
     return f"{t},{r},{sign}"
 
 
+def ds_x4(query: str = "", body: str = "") -> str:
+    """通行证（passport）接口使用的 DS v2 签名（x4 salt）。"""
+    t = str(int(time.time()))
+    r = str(random.randint(100000, 200000))
+    sign = _md5(f"salt={PASSPORT_X4_SALT}&t={t}&r={r}&b={body}&q={query}")
+    return f"{t},{r},{sign}"
+
+
 # ---------------------------------------------------------------------------
 # Cookie 工具
 # ---------------------------------------------------------------------------
@@ -215,7 +234,24 @@ def describe_award(awards: list[dict[str, Any]], index: int) -> str:
     return f"「{award.get('name', '未知')}」x{award.get('cnt', '?')}"
 
 
-@register("astrbot_plugin_miyoushe_sign", "AstrBot Developer", "每天自动在米游社进行每日签到", "v1.0.1")
+def make_qr_png(text: str) -> bytes:
+    """将文本渲染为二维码 PNG 图片（字节）。"""
+    import qrcode
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=8,
+        border=2,
+    )
+    qr.add_data(text)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+@register("astrbot_plugin_miyoushe_sign", "AstrBot Developer", "每天自动在米游社进行每日签到", "v1.1.0")
 class MiyousheSignPlugin(Star):
     """米游社每日签到插件。"""
 
@@ -281,6 +317,56 @@ class MiyousheSignPlugin(Star):
     async def help_cmd(self, event: AstrMessageEvent):
         """查看米游社签到插件帮助"""
         yield event.plain_result(HELP_TEXT)
+
+    @filter.command("米游社扫码登录", alias={"mys扫码", "mys_qr", "mysqr"})
+    async def qr_login(self, event: AstrMessageEvent):
+        """用米游社 App 扫码登录，自动获取并保存完整 Cookie"""
+        yield event.plain_result("正在生成登录二维码…")
+        try:
+            url, ticket = await self._qr_fetch()
+        except Exception as e:
+            logger.error(f"【米游社签到】生成二维码失败: {e}")
+            yield event.plain_result(f"❌ 生成二维码失败：{e}")
+            return
+        # 发送二维码图片（失败则回退为发送链接）
+        try:
+            png = make_qr_png(url)
+            path = self._save_qr_image(png)
+            yield event.image_result(path)
+        except Exception as e:
+            logger.warning(f"【米游社签到】生成二维码图片失败，改用链接: {e}")
+            yield event.image_result(url)
+        yield event.plain_result(
+            "请用米游社 App 扫描上方二维码，并在手机上点击「确认登录」。\n"
+            "正在等待扫码结果…（120 秒内有效，也可回复其他消息稍候）"
+        )
+        # 轮询等待用户扫码确认
+        try:
+            cred = await self._qr_wait(ticket)
+        except asyncio.TimeoutError:
+            yield event.plain_result("❌ 扫码超时，请重新发送 /mys扫码 再试。")
+            return
+        except Exception as e:
+            yield event.plain_result(f"❌ 扫码失败：{e}")
+            return
+        # 用 stoken 换取 ltoken / cookie_token
+        ltoken, cookie_token = "", ""
+        try:
+            ltoken = await self._get_ltoken(cred["stoken"], cred["mid"])
+            cookie_token = await self._get_cookie_token(cred["stoken"], cred["mid"])
+        except Exception as e:
+            logger.warning(f"【米游社签到】换取 ltoken/cookie_token 失败: {e}")
+        # 构建完整 Cookie 并保存
+        full_cookie = self._build_full_cookie(
+            cred["stuid"], cred["mid"], cred["stoken"], ltoken, cookie_token
+        )
+        self.config["cookie"] = full_cookie
+        self.config.save_config()
+        self._save_bind(event.unified_msg_origin)
+        yield event.plain_result(
+            "✅ 扫码登录成功！Cookie 已自动保存到插件配置。\n"
+            "发送 /mys测试 验证，/mys签到 立即签到。"
+        )
 
     # ------------------------------------------------------------------
     # 签到主流程
@@ -565,6 +651,151 @@ class MiyousheSignPlugin(Star):
                 logger.error(f"【米游社签到】推送签到结果失败：{e}")
         except Exception as e:
             logger.error(f"【米游社签到】自动签到执行异常：{e}")
+
+    # ------------------------------------------------------------------
+    # 扫码登录
+    # ------------------------------------------------------------------
+
+    def _passport_headers(self, body: str) -> dict:
+        """passport 接口（生成/查询二维码、换取 token）使用的请求头。"""
+        return {
+            "User-Agent": PASSPORT_APP_UA,
+            "Accept": "*/*",
+            "Accept-Language": "zh-cn",
+            "x-rpc-client_type": "3",
+            "x-rpc-app_version": PASSPORT_APP_VERSION,
+            "x-rpc-device_id": str(self.config.get("device_id", "")),
+            "x-rpc-device_fp": str(self.config.get("device_fp", "")),
+            "x-rpc-game_biz": "bbs_cn",
+            "x-rpc-app_id": PASSPORT_APP_ID,
+            "x-rpc-sdk_version": PASSPORT_APP_VERSION,
+            "x-rpc-device_model": "Mi 14",
+            "x-rpc-device_name": "Mihoyo Capture",
+            "x-rpc-account_version": PASSPORT_APP_VERSION,
+            "DS": ds_x4(body=body),
+            "Content-Type": "application/json; charset=UTF-8",
+        }
+
+    async def _qr_fetch(self) -> tuple[str, str]:
+        """创建登录二维码，返回 (二维码内容 url, ticket)。"""
+        data = await self._post_json(
+            QRCODE_FETCH_URL, headers=self._passport_headers("{}"), json_data={}
+        )
+        if data.get("retcode") != 0:
+            raise RuntimeError(f"{data.get('message')}({data.get('retcode')})")
+        d = data.get("data") or {}
+        url = str(d.get("url") or "")
+        ticket = str(d.get("ticket") or "")
+        if not url or not ticket:
+            raise RuntimeError("二维码接口未返回 url/ticket")
+        return url, ticket
+
+    async def _qr_wait(self, ticket: str, timeout: int = 120) -> dict:
+        """轮询扫码状态，成功后返回 {stoken, mid, stuid}。"""
+        started = time.time()
+        while time.time() - started < timeout:
+            body = json.dumps({"ticket": ticket}, separators=(",", ":"))
+            data = await self._post_json(
+                QRCODE_QUERY_URL, headers=self._passport_headers(body), json_data={"ticket": ticket}
+            )
+            if data.get("retcode") != 0:
+                raise RuntimeError(
+                    f"查询二维码状态失败：{data.get('message')}({data.get('retcode')})"
+                )
+            sd = data.get("data") or {}
+            status = str(sd.get("status") or "")
+            if status == "Confirmed":
+                ui = sd.get("user_info") or {}
+                mid = str(ui.get("mid") or "")
+                stuid = str(ui.get("aid") or "")
+                tokens = sd.get("tokens") or []
+                stoken = str(tokens[0].get("token") or "") if tokens else ""
+                if not stoken or not mid or not stuid:
+                    raise RuntimeError("扫码结果缺少 stoken/mid/stuid")
+                return {"stoken": stoken, "mid": mid, "stuid": stuid}
+            await asyncio.sleep(2)
+        raise asyncio.TimeoutError("扫码登录超时")
+
+    async def _get_ltoken(self, stoken: str, mid: str) -> str:
+        """用 stoken + mid 换取 ltoken（网页端登录凭证）。"""
+        headers = {
+            "User-Agent": f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) miHoYoBBS/{BBS_VERSION}",
+            "x-rpc-app_version": BBS_VERSION,
+            "x-rpc-client_type": "5",
+            "X-Requested-With": "com.mihoyo.hyperion",
+            "Referer": "https://webstatic.mihoyo.com",
+            "x-rpc-device_id": str(self.config.get("device_id", "")),
+            "x-rpc-device_fp": str(self.config.get("device_fp", "")),
+            "Cookie": f"mid={mid};stoken={stoken}",
+            "DS": ds_x4(query=f"stoken={stoken}"),
+        }
+        data = await self._get_json(
+            LTOKEN_BY_STOKEN_URL, headers=headers, params={"stoken": stoken}
+        )
+        if data.get("retcode") != 0:
+            raise RuntimeError(
+                f"stoken 换 ltoken 失败：{data.get('message')}({data.get('retcode')})"
+            )
+        return str((data.get("data") or {}).get("ltoken") or "")
+
+    async def _get_cookie_token(self, stoken: str, mid: str) -> str:
+        """用 stoken + mid 换取 cookie_token（网页端登录凭证）。"""
+        headers = {
+            "User-Agent": f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) miHoYoBBS/{BBS_VERSION}",
+            "x-rpc-app_version": BBS_VERSION,
+            "x-rpc-client_type": "2",
+            "X-Requested-With": "com.mihoyo.hyperion",
+            "Referer": "https://webstatic.mihoyo.com",
+            "x-rpc-device_id": str(self.config.get("device_id", "")),
+            "x-rpc-device_fp": str(self.config.get("device_fp", "")),
+            "x-rpc-aigis": "",
+            "Cookie": f"mid={mid};stoken={stoken}",
+            "DS": ds_x4(query=f"stoken={stoken}"),
+        }
+        data = await self._get_json(
+            COOKIE_TOKEN_BY_STOKEN_URL, headers=headers, params={"stoken": stoken}
+        )
+        if data.get("retcode") != 0:
+            raise RuntimeError(
+                f"stoken 换 cookie_token 失败：{data.get('message')}({data.get('retcode')})"
+            )
+        return str((data.get("data") or {}).get("cookie_token") or "")
+
+    def _build_full_cookie(self, uid: str, mid: str, stoken: str, ltoken: str, cookie_token: str) -> str:
+        """构建同时兼容社区签到（stuid/stoken）和游戏签到（网页字段）的完整 Cookie。"""
+        parts: list[str] = []
+        if ltoken:
+            parts.append(f"ltoken={ltoken}")
+        if cookie_token:
+            parts.append(f"cookie_token={cookie_token}")
+        parts.extend(
+            [
+                f"account_id={uid}",
+                f"account_id_v2={uid}",
+                f"account_mid_v2={mid}",
+                f"ltmid_v2={mid}",
+                f"ltuid={uid}",
+                f"ltuid_v2={uid}",
+                f"login_uid={uid}",
+                f"stuid={uid}",
+                f"stoken={stoken}",
+                f"mid={mid}",
+            ]
+        )
+        return "; ".join(parts)
+
+    def _save_qr_image(self, png: bytes) -> str:
+        """把二维码 PNG 保存到 AstrBot data/temp 目录，返回本地路径。"""
+        try:
+            data_dir = str(self.context.get_config().get("data_dir", "data") or "data")
+        except Exception:
+            data_dir = "data"
+        temp_dir = os.path.join(data_dir, "temp")
+        os.makedirs(temp_dir, exist_ok=True)
+        path = os.path.join(temp_dir, f"mys_qr_{uuid.uuid4().hex}.png")
+        with open(path, "wb") as f:
+            f.write(png)
+        return path
 
     # ------------------------------------------------------------------
     # 内部工具
